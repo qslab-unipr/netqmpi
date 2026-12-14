@@ -51,6 +51,7 @@ class QoalaCommunicator(QMPICommunicator):
         super().__init__(rank, size)
         self._config = config
         self._executor = executor
+        self._joint_results = None
 
     # ------------------------------------------------------------------
     # Context manager
@@ -86,8 +87,8 @@ class QoalaCommunicator(QMPICommunicator):
         if len(QoalaCommunicator._registry) == self.size:
             registry = dict(QoalaCommunicator._registry)
             QoalaCommunicator._registry.clear()
-            results = self._executor.run_simulation(registry)
-            for rank, comm in ((r, c) for r, (_, c) in registry.items()):
-                comm.results = results.get(rank, {})
-
+            local_results, joint_results = self._executor.run_simulation(registry)
+            self.results = local_results
+            self._joint_results = joint_results
+        
         return None

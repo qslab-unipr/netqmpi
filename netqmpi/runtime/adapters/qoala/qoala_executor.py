@@ -146,8 +146,18 @@ class QoalaRunConfig(RunConfig):
     link_fidelity: float = 1.0
     seed: Optional[int] = None
     concurrent_shots: int = 1
+    formalism: str = "DM"
 
     def __post_init__(self) -> None:
+        self.formalism = self.formalism.upper()
+
+        supported = {"DM", "KET", "STAB", "GSLC"}
+        if self.formalism not in supported:
+            raise ValueError(
+                f"Unsupported quantum formalism '{self.formalism}'. "
+                f"Choose one of {sorted(supported)}."
+            )
+
         if not (0.25 <= self.link_fidelity <= 1.0):
             raise ValueError(
                 f"link_fidelity must be in [0.25, 1.0], got {self.link_fidelity}."
@@ -265,7 +275,7 @@ class QoalaExecutorAdapter(Executor):
 
     def run_simulation(
         self, registry: Dict[int, Tuple[QoalaProgramSpec, QoalaCommunicator]]
-    ) -> Dict[int, Dict[str, int]]:
+    ) -> Tuple[Dict[str, int], Dict[str, int]]:
         """
         Run every rank's program for the configured number of shots.
 
@@ -300,19 +310,36 @@ class QoalaExecutorAdapter(Executor):
         # QoalaQDeviceConfig with noise is supplied).
         topology = self._build_topology(num_qubits)
         programs = {r: QoalaParser(registry[r][0].iqoala_text).parse() for r in ranks}
-
+                
         program_results: Dict[int, List[Any]] = {r: [] for r in ranks}
         for index, shots in enumerate(plan):
             seed = None if self._config.seed is None else self._config.seed + index
             for rank, results in self._simulate(
                     ranks, registry, programs, topology, shots, seed).items():
                 program_results[rank].extend(results)
-
-        return {
-            r: self._build_counts(program_results[r], registry[r][0].outputs, rank=r)
+    
+        rank_results =  {
+            r: self._build_results(program_results[r], registry[r][0].outputs, rank=r)
             for r in ranks
         }
-
+        
+        joint_results = [
+            "".join(rank_results[r][shot] for r in ranks)
+            for shot in range(self._config.shots)
+        ]
+        
+        local_counts : Dict[str, Dict[str, int]] = {r : {} for r in ranks}
+        joint_counts: Dict[tuple, int] = {}
+        
+        for r in ranks:
+            for shot in rank_results[r]:
+                local_counts[r][shot] = local_counts[r].get(shot, 0) + 1
+            
+        for shot in joint_results:
+            joint_counts[shot] = joint_counts.get(shot, 0) + 1
+        
+        return local_counts, joint_counts
+    
     @staticmethod
     def plan_simulations(shots: int, concurrent_shots: int) -> List[int]:
         """
@@ -381,9 +408,18 @@ class QoalaExecutorAdapter(Executor):
         from qoala.runtime.program import ProgramInput
         from qoala.sim.build import build_network_from_config
         from qoala.util.runner import create_batch
-
+        
         ns.sim_reset()
-        ns.set_qstate_formalism(ns.QFormalism.DM)
+
+        try:
+            formalism = getattr(ns.QFormalism, self._config.formalism)
+        except AttributeError:
+            raise ValueError(
+                f"NetSquid does not support formalism '{self._config.formalism}'."
+            )
+
+        ns.set_qstate_formalism(formalism)
+                
         if seed is not None:
             ns.set_random_state(seed=seed)
 
@@ -446,12 +482,13 @@ class QoalaExecutorAdapter(Executor):
 
         network.start()
         ns.sim_run()
-
-        return {
+        
+        results = {
             r: list(network.nodes[self._rank_name(r)]
                     .scheduler.get_batch_results()[0].results)
             for r in ranks
         }
+        return results
 
     # ------------------------------------------------------------------
     # Helpers
@@ -548,10 +585,10 @@ class QoalaExecutorAdapter(Executor):
         )
 
     @staticmethod
-    def _build_counts(
+    def _build_results(
         program_results: List[Any], outputs: List[Tuple[int, str]],
         rank: Optional[int] = None,
-    ) -> Dict[str, int]:
+    ) -> List[str]:
         """
         Aggregate per-iteration program results into a measurement histogram.
 
@@ -575,7 +612,7 @@ class QoalaExecutorAdapter(Executor):
         if not outputs:
             return {}
         ordered_vars = [var for _, var in sorted(outputs, key=lambda t: t[0])]
-        counts: Dict[str, int] = {}
+        results: List[str] = []
         for shot, result in enumerate(program_results):
             missing = [var for var in ordered_vars if var not in result.values]
             if missing:
@@ -588,5 +625,5 @@ class QoalaExecutorAdapter(Executor):
                     f"waiting on a peer that is waiting on it, or on memory "
                     f"that is never freed.")
             bits = "".join(str(int(result.values[var])) for var in ordered_vars)
-            counts[bits] = counts.get(bits, 0) + 1
-        return counts
+            results.append(bits)
+        return results

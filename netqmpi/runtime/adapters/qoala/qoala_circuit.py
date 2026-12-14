@@ -118,9 +118,20 @@ class QoalaCircuitAdapter(Circuit):
         self._counter: int = 0                               # routine/request names
         self._var_counter: int = 0                           # host variable names
         # Scratch virtual-qubit slot used to hold the EPR half during a qsend.
-        self._scratch: int = self.num_qubits
+        self._scratch: int = None
         self._phys_qubits: int = self.num_qubits
 
+    def _allocate_comm_q(self, slot: int) -> int:
+        q = self.num_qubits + slot
+        
+        self._phys_qubits = max(self._phys_qubits, q + 1)
+        
+        if q in self._allocated:
+            raise RuntimeError(f"Communication qubit Q{q} is already allocated")
+
+        self._allocated.add(q)
+        return q
+    
     # ------------------------------------------------------------------
     # Public entry point
     # ------------------------------------------------------------------
@@ -170,6 +181,30 @@ class QoalaCircuitAdapter(Circuit):
     def _translate_qrecv(self, op: QRecv):
         self._flush_local()
         self._emit_qrecv(op)
+        
+    def _translate_qscatter(self, op: QScatter):
+        self._flush_local()
+        self._translate_operation_container(op)
+
+    def _translate_qgather(self, op: QGather):
+        self._flush_local()
+        self._translate_operation_container(op)
+
+    def _translate_expose(self, op: Expose):
+        self._flush_local()
+                
+        if op.rank == op.root:
+            self._emit_expose_root(op)
+        else:
+            self._emit_expose_receiver(op)
+
+    def _translate_unexpose(self, op: Unexpose):
+        self._flush_local()
+                        
+        if op.rank == op.root:
+            self._emit_unexpose_root(op)
+        else:
+            self._emit_unexpose_receiver(op)
 
     # -- Out-of-scope operations (v1) ----------------------------------
 
@@ -181,19 +216,7 @@ class QoalaCircuitAdapter(Circuit):
 
     def _translate_barrier(self, op: Barrier):
         raise NotImplementedError("Barrier is not implemented for the Qoala backend yet.")
-
-    def _translate_qscatter(self, op: QScatter):
-        raise NotImplementedError("QScatter is not implemented for the Qoala backend yet.")
-
-    def _translate_qgather(self, op: QGather):
-        raise NotImplementedError("QGather is not implemented for the Qoala backend yet.")
-
-    def _translate_expose(self, op: Expose):
-        raise NotImplementedError("Expose is not implemented for the Qoala backend yet.")
-
-    def _translate_unexpose(self, op: Unexpose):
-        raise NotImplementedError("Unexpose is not implemented for the Qoala backend yet.")
-
+    
     # ------------------------------------------------------------------
     # Local gate/measure routine emission
     # ------------------------------------------------------------------
@@ -330,6 +353,8 @@ class QoalaCircuitAdapter(Circuit):
             return [f"cnot Q{control} Q{target}"]
         if target_gate.name == "Z":
             return [f"cphase Q{control} Q{target}"]
+        if target_gate.name in {"P","S","T"}:
+            return self._controlled_phase_lines(control,target,target_gate.params[0])
         if target_gate.name == "RZ":
             raise NotImplementedError(
                 "Controlled-RZ is not implemented for the Qoala backend: "
@@ -339,7 +364,18 @@ class QoalaCircuitAdapter(Circuit):
         raise NotImplementedError(
             f"Controlled-{target_gate.name} is not implemented for the Qoala backend yet."
         )
-
+    
+    def _controlled_phase_lines(self, control: int, target: int, theta: float) -> List[str]:
+        n = self._angle_to_n(theta)
+        d = _ROT_DENOM_EXP + 1
+        return [
+            f"cnot Q{control} Q{target}",
+            f"rot_z Q{target} {-n} {d}",
+            f"cnot Q{control} Q{target}",
+            f"rot_z Q{control} {n} {d}",
+            f"rot_z Q{target} {n} {d}",
+        ]
+    
     @staticmethod
     def _angle_to_n(theta: float) -> int:
         """Discretize a rotation angle to ``n`` for ``rot_* Q n d`` (d fixed)."""
@@ -354,18 +390,17 @@ class QoalaCircuitAdapter(Circuit):
         """Emit the sender-side teleportation blocks for a ``qsend``."""
         dest = op.dest_rank
         self._peers.add(dest)
-        self._phys_qubits = max(self._phys_qubits, self.num_qubits + 1)
+        comm_q = self._allocate_comm_q(op.comm_slot)
 
         for q in op.qubits:
             tag = self._counter
             self._counter += 1
-            scratch = self._scratch
-
+            
             # QC: create an EPR pair with the destination (scratch slot).
             req_name = f"epr_send_{tag}"
             self._requests.append(
                 self._format_request(req_name, remote=dest, socket_id=dest,
-                                    virt_id=scratch, role="create")
+                                    virt_id=comm_q, role="create")
             )
             self._host_blocks.append(("QC", [f"run_request() : {req_name}"]))
 
@@ -375,18 +410,18 @@ class QoalaCircuitAdapter(Circuit):
             bsm_name = f"bsm_{tag}"
             body = [
                 f"set Q{q} {q}",
-                f"set Q{scratch} {scratch}",
-                f"cnot Q{q} Q{scratch}",
+                f"set Q{comm_q} {comm_q}",
+                f"cnot Q{q} Q{comm_q}",
                 f"h Q{q}",
                 f"meas Q{q} M0",
-                f"meas Q{scratch} M1",
+                f"meas Q{comm_q} M1",
                 "store M0 @output[0]",
                 "store M1 @output[1]",
             ]
             # Both qubits are consumed by the measurement (nothing kept).
             self._subroutines.append(
                 self._format_subroutine(bsm_name, params=[], ret_vars=[m1, m2],
-                                        uses=[q, scratch], keeps=[], body=body)
+                                        uses=[q, comm_q], keeps=[], body=body)
             )
             self._host_blocks.append(("QL", [f"tuple<{m1}; {m2}> = run_subroutine() : {bsm_name}"]))
 
@@ -397,6 +432,7 @@ class QoalaCircuitAdapter(Circuit):
             )
             # The user qubit slot is freed after the BSM.
             self._allocated.discard(q)
+            self._allocated.discard(comm_q)
 
     def _emit_qrecv(self, op: QRecv) -> None:
         """Emit the receiver-side teleportation blocks for a ``qrecv``."""
@@ -445,7 +481,184 @@ class QoalaCircuitAdapter(Circuit):
             self._host_blocks.append(
                 ("QL", [f"run_subroutine(tuple<{m1}; {m2}>) : {corr_name}"])
             )
+    
+    def _emit_expose_root(self, op: Expose) -> None:
+        root = op.root
+        receivers = op.receivers
+        data_q = op.data_qubit
+        self._peers.update(receivers)
+                
+        if data_q is None:
+            raise RuntimeError(
+                f"Root rank {root} has no data_qubit in {op!r}."
+            )
+        
+        for dest in receivers:
+            # EPR pair with receivers
+            comm_q = self._allocate_comm_q(op.comm_slot)
+            
+            req_name = f"expose_epr_{self._counter}"
+            self._counter += 1
+            
+            self._requests.append(
+                    self._format_request(req_name, remote=dest, socket_id=dest,
+                                                virt_id=comm_q, role="create")
+            )
+            self._host_blocks.append(("QC", [f"run_request() : {req_name}"]))
+            
+            # Fusion into ghz state
+            fusion_m = f"m_{self._var_counter}"
+            self._var_counter += 1
+            
+            fuse_name = f"fuse_scratch_{self._counter}" 
+            self._counter += 1
+            
+            fuse_body = []
+            
+            if data_q not in self._allocated:
+                fuse_body.append(f"init Q{data_q}")
+                
+            fuse_body.extend([
+                f"set Q{data_q} {data_q}",
+                f"set Q{comm_q} {comm_q}",
 
+                f"cnot Q{data_q} Q{comm_q}",
+                
+                f"meas Q{comm_q} M0",
+                "store M0 @output[0]",
+            ])
+            
+            self._subroutines.append(
+                self._format_subroutine(fuse_name, params=[], ret_vars=[fusion_m],
+                                                uses=[data_q, comm_q], keeps=[data_q], body=fuse_body)
+            )
+            self._host_blocks.append(
+                ("QL", [f"tuple<{fusion_m}> = run_subroutine() : {fuse_name}"])
+            ) 
+            
+            # Send fusion result to receiver for correction            
+            self._host_blocks.append(("CL",[f"send_cmsg(csocket_{dest}, {fusion_m})"]))
+            
+            self._allocated.discard(comm_q)
+        
+    def _emit_expose_receiver(self, op: Expose) -> None:
+        root = op.root
+        self._peers.add(root)
+        comm_q = self._allocate_comm_q(op.comm_slot)
+        
+        # Receive epr pair from root
+        req_name = f"expose_epr_{self._counter}"
+        self._counter += 1
+        
+        self._requests.append(
+                self._format_request(req_name, remote=root, socket_id=root,
+                                            virt_id=comm_q, role="receive")
+        )
+        self._host_blocks.append(("QC", [f"run_request() : {req_name}"]))
+        
+        # root correction
+        control_m = f"m_{self._var_counter}"
+        self._var_counter += 1
+        
+        self._host_blocks.append(("CC",[f"{control_m} = recv_cmsg(csocket_{root})"]))
+        
+        corr_name = f"x_correct_{self._counter}"
+        self._counter += 1
+        
+        corr_body = [
+            f"set Q{comm_q} {comm_q}",
+            "set R0 0",
+            "load C0 @input[0]",
+            "beq C0 R0 2",
+            f"x Q{comm_q}",
+            "set R15 0"
+        ]
+        
+        self._subroutines.append(
+            self._format_subroutine(corr_name, params=[control_m], ret_vars=[],
+                                            uses=[comm_q], keeps=[comm_q], body=corr_body)
+        )
+        
+        self._host_blocks.append(
+            ("QL", [f"run_subroutine(tuple<{control_m}>) : {corr_name}"])
+        )
+    
+        
+    def _emit_unexpose_root(self, op: Unexpose):
+        data_qubit = op.data_qubit
+        
+        receiver_vars = []
+                
+        for receiver in op.receivers:
+            
+            # Receive correction from receivers
+            m = f"m_{self._var_counter}"
+            self._var_counter += 1
+            
+            self._host_blocks.append(("CC",[f"{m} = recv_cmsg(csocket_{receiver})"]))
+            receiver_vars.append(m)
+
+        corr_name = f"corr_root_{self._var_counter}"
+        self._var_counter += 1
+        
+        corr_body = [
+            f"set Q{data_qubit} {data_qubit}",
+            "set R0 0",
+            "set R1 0",
+            "set R2 2"
+        ]
+        
+        # Get parity to determine correction
+        for i in range(len(receiver_vars)):
+             corr_body.extend([
+                f"set C15 {i}",
+                "load C0 @input[C15]",
+                "addm R1 R1 C0 R2",
+            ])
+        
+        corr_body.extend([
+            "beq R1 R0 2",
+            f"z Q{data_qubit}",
+            "set R15 0"
+        ])
+        
+        self._subroutines.append(
+            self._format_subroutine(corr_name, params=receiver_vars, ret_vars=[],
+                                            uses=[data_qubit], keeps=[data_qubit], body=corr_body)
+        )
+        
+        self._host_blocks.append(
+            ("QL", [f"run_subroutine(tuple<{'; '.join(receiver_vars)}>) : {corr_name}"])
+        )
+            
+    def _emit_unexpose_receiver(self, op: Unexpose):
+        root = op.root
+        comm_q = self._num_qubits + op.comm_slot
+        
+        m = f"m_{self._var_counter}"
+        self._var_counter += 1
+        
+        meas_name = f"meas_{self._counter}"
+        self._counter += 1
+        
+        meas_body = [
+            f"set Q{comm_q} {comm_q}",
+            f"h Q{comm_q}",
+            f"meas Q{comm_q} M0",
+            "store M0 @output[0]",
+        ]
+        
+        self._subroutines.append(
+            self._format_subroutine(meas_name, params=[], ret_vars=[m],
+                                            uses=[comm_q], keeps=[], body=meas_body)
+        )
+        
+        self._host_blocks.append(("QL",[f"tuple<{m}> = run_subroutine(): {meas_name}"]))
+        
+        self._host_blocks.append(("CL",[f"send_cmsg(csocket_{root}, {m})"]))
+        
+        self._allocated.discard(comm_q)
+    
     # ------------------------------------------------------------------
     # Text assembly helpers
     # ------------------------------------------------------------------
